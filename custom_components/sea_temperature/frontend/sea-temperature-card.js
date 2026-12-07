@@ -1,6 +1,6 @@
 /* Sea Temperature card — bundled with the sea_temperature integration. */
 
-const CARD_VERSION = "0.7.0";
+const CARD_VERSION = "0.7.1";
 const DOMAIN = "sea_temperature";
 const REFRESH_MS = 30 * 60 * 1000;
 
@@ -20,6 +20,16 @@ const SWIM_LABELS = {
 
 const esc = (v) =>
   String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// The model reports sea temperature to 0.1 °C, so a slowly changing sea comes
+// through as long flat runs with sudden steps. A centred moving average (half
+// width in points; the window shrinks at the ends) turns those into a slope.
+const smooth = (pts, half) => pts.map((p, i) => {
+  const lo = Math.max(0, i - half), hi = Math.min(pts.length - 1, i + half);
+  let sum = 0;
+  for (let j = lo; j <= hi; j++) sum += pts[j].v;
+  return { t: p.t, v: sum / (hi - lo + 1) };
+});
 
 class SeaTemperatureCard extends HTMLElement {
   constructor() {
@@ -169,9 +179,10 @@ class SeaTemperatureCard extends HTMLElement {
       });
       const hourly = res?.response?.[entityId]?.hourly || [];
       const end = Date.now() + days * 86400000;
-      return hourly
+      const pts = hourly
         .map((p) => ({ t: Date.parse(p.datetime), v: Number(p.temperature) }))
-        .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v) && p.t <= end);
+        .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v));
+      return smooth(pts, 6).filter((p) => p.t <= end);
     } catch (err) {
       console.debug("sea-temperature-card: no forecast", err);
       return [];
