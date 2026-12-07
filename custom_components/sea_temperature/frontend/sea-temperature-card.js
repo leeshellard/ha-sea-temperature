@@ -1,6 +1,6 @@
 /* Sea Temperature card — bundled with the sea_temperature integration. */
 
-const CARD_VERSION = "0.5.1";
+const CARD_VERSION = "0.7.0";
 const DOMAIN = "sea_temperature";
 const REFRESH_MS = 30 * 60 * 1000;
 
