@@ -5,7 +5,7 @@ const DOMAIN = "sea_temperature";
 const REFRESH_MS = 30 * 60 * 1000;
 
 const KEYS = [
-  "sea_temperature", "swim_comfort", "sea_state", "temperature_change",
+  "sea_temperature", "sea_temperature_tomorrow", "swim_comfort", "sea_state", "temperature_change",
   "tide_state", "next_high_tide", "next_low_tide",
   "wave_height", "wave_period", "wave_direction",
 ];
@@ -30,6 +30,7 @@ class SeaTemperatureCard extends HTMLElement {
     this._history = null;      // [{t: ms, v: number}]
     this._historyFor = null;   // entity id the history belongs to
     this._historyAt = 0;
+    this._forecast = [];       // [{t: ms, v: number}], from the get_forecast action
     this._loading = false;
     this._signature = "";
     this._hoverIndex = null;
@@ -63,7 +64,7 @@ class SeaTemperatureCard extends HTMLElement {
     if (!config || !config.entity) {
       throw new Error("Choose a Sea Temperature sensor (any sensor from the beach).");
     }
-    this._config = { days: 7, show_graph: true, ...config };
+    this._config = { days: 7, show_graph: true, forecast_days: 3, ...config };
     this._history = null;
     this._historyFor = null;
     this._signature = "";
@@ -136,8 +137,12 @@ class SeaTemperatureCard extends HTMLElement {
     if (this._historyFor === tempId && !stale) return;
     this._loading = true;
     try {
-      const points = await this._fetchHistory(tempId);
+      const [points, forecast] = await Promise.all([
+        this._fetchHistory(tempId),
+        this._fetchForecast(tempId),
+      ]);
       this._history = points;
+      this._forecast = forecast;
       this._historyFor = tempId;
       this._historyAt = Date.now();
     } catch (err) {
@@ -148,6 +153,28 @@ class SeaTemperatureCard extends HTMLElement {
     } finally {
       this._loading = false;
       this._render();
+    }
+  }
+
+  async _fetchForecast(entityId) {
+    const days = Math.max(0, Math.min(Number(this._config.forecast_days) || 0, 7));
+    if (!days) return [];
+    try {
+      const res = await this._hass.callWS({
+        type: "call_service",
+        domain: DOMAIN,
+        service: "get_forecast",
+        target: { entity_id: entityId },
+        return_response: true,
+      });
+      const hourly = res?.response?.[entityId]?.hourly || [];
+      const end = Date.now() + days * 86400000;
+      return hourly
+        .map((p) => ({ t: Date.parse(p.datetime), v: Number(p.temperature) }))
+        .filter((p) => Number.isFinite(p.t) && Number.isFinite(p.v) && p.t <= end);
+    } catch (err) {
+      console.debug("sea-temperature-card: no forecast", err);
+      return [];
     }
   }
 
@@ -267,7 +294,8 @@ class SeaTemperatureCard extends HTMLElement {
       const c = Number(changeS.state);
       if (Number.isFinite(c)) {
         const arrow = c > 0.04 ? "▲" : c < -0.04 ? "▼" : "▬";
-        change = `<span class="change clickable" ${this._btn(ids.temperature_change)} title="Change over the last 24 hours (model). Click for history.">${arrow} ${Math.abs(c).toFixed(1)}${esc(unit)} / 24 h</span>`;
+        const from = changeS.attributes?.change_source === "buoy" ? "measured by the buoy" : "model";
+        change = `<span class="change clickable" ${this._btn(ids.temperature_change)} title="Change over the last 24 hours (${from}). Click for history.">${arrow} ${Math.abs(c).toFixed(1)}${esc(unit)} / 24 h</span>`;
       }
     }
 
@@ -308,6 +336,7 @@ class SeaTemperatureCard extends HTMLElement {
             <div class="cell clickable" ${this._btn(ids.tide_state)}><div class="label">Tide ${tideApprox ? `<span class="approx" title="${esc(tideSource)}">(${tideApprox})</span>` : ""}</div><div class="val">${tideArrow} ${esc(tideS ? this._fmtState(ids.tide_state) : "–")}</div></div>
             <div class="cell clickable" ${this._btn(ids.next_high_tide)}><div class="label">Next high</div><div class="val">${esc(this._fmtTime(ids.next_high_tide))}</div></div>
             <div class="cell clickable" ${this._btn(ids.next_low_tide)}><div class="label">Next low</div><div class="val">${esc(this._fmtTime(ids.next_low_tide))}</div></div>
+            ${this._state(ids.sea_temperature_tomorrow) ? `<div class="cell clickable" ${this._btn(ids.sea_temperature_tomorrow)}><div class="label">Tomorrow</div><div class="val">${esc(this._fmtState(ids.sea_temperature_tomorrow))}</div></div>` : ""}
           </div>
           ${graph}
         </div>
@@ -324,16 +353,24 @@ class SeaTemperatureCard extends HTMLElement {
       return `<div class="graph muted">Collecting history. The ${days}-day graph fills in as Home Assistant records the sensor.</div>`;
     }
     const W = Math.max(240, Math.round((this.getBoundingClientRect().width || 360) - 32)), H = 150, L = 34, R = 8, T = 10, B = 22;
-    const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
-    let lo = Math.min(...pts.map((p) => p.v)), hi = Math.max(...pts.map((p) => p.v));
+    const now = Date.now();
+    const fc = (this._forecast || []).filter((p) => p.t > pts[pts.length - 1].t);
+    const all = pts.concat(fc);
+    const t0 = pts[0].t, t1 = all[all.length - 1].t;
+    let lo = Math.min(...all.map((p) => p.v)), hi = Math.max(...all.map((p) => p.v));
     if (hi - lo < 1) { const mid = (hi + lo) / 2; lo = mid - 0.5; hi = mid + 0.5; }
     else { lo = Math.floor(lo * 2) / 2 - 0.25; hi = Math.ceil(hi * 2) / 2 + 0.25; }
     const x = (t) => L + ((t - t0) / (t1 - t0 || 1)) * (W - L - R);
     const y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
     this._geom = { x, y, t0, t1, W, H, L, R, T, B };
 
-    const line = pts.map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
-    const area = `${line}L${x(t1).toFixed(1)},${H - B}L${x(t0).toFixed(1)},${H - B}Z`;
+    const path = (arr) => arr.map((p, i) => `${i ? "L" : "M"}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join("");
+    const line = path(pts);
+    const tLast = pts[pts.length - 1].t;
+    const area = `${line}L${x(tLast).toFixed(1)},${H - B}L${x(t0).toFixed(1)},${H - B}Z`;
+    // The forecast carries on from the last recorded point.
+    const fcLine = fc.length ? path([pts[pts.length - 1], ...fc]) : "";
+    const nowX = x(Math.min(now, t1)).toFixed(1);
 
     const vmin = pts.reduce((a, b) => (b.v < a.v ? b : a));
     const vmax = pts.reduce((a, b) => (b.v > a.v ? b : a));
@@ -343,7 +380,7 @@ class SeaTemperatureCard extends HTMLElement {
     let ticks = "";
     const d = new Date(t0); d.setHours(24, 0, 0, 0);
     const spanDays = (t1 - t0) / 86400000;
-    const every = spanDays > 10 ? 2 : 1;
+    const every = spanDays > 20 ? 3 : spanDays > 10 ? 2 : 1;
     let n = 0;
     for (let tt = d.getTime(); tt < t1; tt += 86400000, n++) {
       if (n % every) continue;
@@ -355,8 +392,8 @@ class SeaTemperatureCard extends HTMLElement {
     return `
       <div class="graph">
         <div class="graph-head"><span class="clickable" ${this._btn(this._siblings().sea_temperature)}>Last ${days} days ›</span>
-          <span class="muted">low ${vmin.v.toFixed(1)} · high ${vmax.v.toFixed(1)} ${esc(unit)}</span></div>
-        <svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" class="svg" role="img" aria-label="Sea temperature over the last ${days} days">
+          <span class="muted">low ${vmin.v.toFixed(1)} · high ${vmax.v.toFixed(1)} ${esc(unit)}${fc.length ? ` · <span class="fc-key"><svg width="16" height="6" aria-hidden="true"><line x1="0" x2="16" y1="3" y2="3" class="line forecast"/></svg> forecast</span>` : ""}</span></div>
+        <svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" class="svg" role="img" aria-label="Sea temperature over the last ${days} days${fc.length ? " and the forecast" : ""}">
           <defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
             <stop offset="0%" stop-color="var(--primary-color)" stop-opacity="0.35"/>
             <stop offset="100%" stop-color="var(--primary-color)" stop-opacity="0.02"/></linearGradient></defs>
@@ -367,6 +404,7 @@ class SeaTemperatureCard extends HTMLElement {
           ${ticks}
           <path d="${area}" fill="url(#g)"/>
           <path d="${line}" class="line" vector-effect="non-scaling-stroke"/>
+          ${fc.length ? `<line x1="${nowX}" x2="${nowX}" y1="${T}" y2="${H - B}" class="now-line"/><path d="${fcLine}" class="line forecast" vector-effect="non-scaling-stroke"/>` : ""}
           <circle cx="${x(vmax.t).toFixed(1)}" cy="${y(vmax.v).toFixed(1)}" r="3" class="dot"/>
           <circle cx="${x(vmin.t).toFixed(1)}" cy="${y(vmin.v).toFixed(1)}" r="3" class="dot"/>
           <g id="hover" style="display:none"><line id="hv" y1="${T}" y2="${H - B}" class="hover-line"/><circle id="hd" r="4" class="dot"/></g>
@@ -378,7 +416,9 @@ class SeaTemperatureCard extends HTMLElement {
   _attachGraphEvents() {
     const svg = this.shadowRoot.querySelector(".svg");
     if (!svg || !this._history || this._history.length < 2) return;
-    const pts = this._history;
+    const hist = this._history;
+    const fc = (this._forecast || []).filter((p) => p.t > hist[hist.length - 1].t);
+    const pts = hist.concat(fc.map((p) => ({ ...p, forecast: true })));
     const g = this._geom;
     const hover = this.shadowRoot.getElementById("hover");
     const hv = this.shadowRoot.getElementById("hv");
@@ -402,9 +442,12 @@ class SeaTemperatureCard extends HTMLElement {
       hv.setAttribute("x1", cx); hv.setAttribute("x2", cx);
       hd.setAttribute("cx", cx); hd.setAttribute("cy", cy);
       tip.style.display = "";
-      tip.textContent = `${p.v.toFixed(1)}${unit} · ${new Date(p.t).toLocaleString(lang, { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
-      const frac = (cx / g.W);
-      tip.style.left = `${Math.min(Math.max(frac * 100, 18), 82)}%`;
+      tip.textContent = `${p.forecast ? "Forecast " : ""}${p.v.toFixed(1)}${unit} · ${new Date(p.t).toLocaleString(lang, { weekday: "short", hour: "2-digit", minute: "2-digit" })}`;
+      // Keep the tooltip inside the card, whatever its width.
+      const box = tip.parentElement.getBoundingClientRect();
+      const half = tip.offsetWidth / 2;
+      const px2 = (cx / g.W) * rect.width + (rect.left - box.left);
+      tip.style.left = `${Math.min(Math.max(px2, half), box.width - half)}px`;
     };
     const leave = () => { hover.style.display = "none"; tip.style.display = "none"; };
     svg.addEventListener("pointermove", move);
@@ -442,6 +485,9 @@ class SeaTemperatureCard extends HTMLElement {
       .svg { width:100%; height:auto; display:block; touch-action:none; }
       .line { fill:none; stroke: var(--primary-color); stroke-width:2; stroke-linejoin:round; }
       .dot { fill: var(--primary-color); }
+      .line.forecast { stroke-dasharray:5 4; opacity:.75; }
+      .now-line { stroke: var(--secondary-text-color); stroke-width:1; opacity:.5; vector-effect:non-scaling-stroke; }
+      .fc-key { white-space:nowrap; }
       .grid-line { stroke: var(--divider-color, rgba(127,127,127,.3)); stroke-width:1; vector-effect:non-scaling-stroke; }
       .hover-line { stroke: var(--secondary-text-color); stroke-width:1; stroke-dasharray:3 3; vector-effect:non-scaling-stroke; }
       .axis { fill: var(--secondary-text-color); font-size:10px; }
@@ -465,16 +511,18 @@ class SeaTemperatureCardEditor extends HTMLElement {
       this.appendChild(this._form);
     }
     this._form.hass = this._hass;
-    this._form.data = { days: 7, show_graph: true, ...this._config };
+    this._form.data = { days: 7, show_graph: true, forecast_days: 3, ...this._config };
     this._form.schema = [
       { name: "entity", required: true, selector: { entity: { domain: "sensor", integration: DOMAIN } } },
       { name: "name", selector: { text: {} } },
       { name: "show_graph", selector: { boolean: {} } },
       { name: "days", selector: { number: { min: 1, max: 30, mode: "box" } } },
+      { name: "forecast_days", selector: { number: { min: 0, max: 7, mode: "box" } } },
     ];
     this._form.computeLabel = (s) => ({
       entity: "Any sensor from the beach", name: "Name (optional)",
       show_graph: "Show history graph", days: "Days of history",
+      forecast_days: "Days of forecast (0 to hide)",
     }[s.name] || s.name);
   }
 }

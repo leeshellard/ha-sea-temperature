@@ -5,8 +5,8 @@ Kept free of Home Assistant imports so it can be tested on its own.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from math import asin, cos, radians, sin, sqrt
 
 import aiohttp
@@ -19,6 +19,7 @@ NDBC_LATEST_URL = "https://www.ndbc.noaa.gov/data/latest_obs/latest_obs.txt"
 
 _CURRENT_FIELDS = "sea_surface_temperature,wave_height,wave_period,wave_direction"
 _TIMEOUT = aiohttp.ClientTimeout(total=20)
+FORECAST_DAYS = 7
 
 
 class SeaTemperatureError(Exception):
@@ -55,9 +56,23 @@ class SeaReading:
     station: str | None = None
     station_distance_km: float | None = None
     model_temperature: float | None = None
-    # Change in modelled sea temperature over the last 24 hours.
+    # Change in sea temperature over the last 24 hours, and where it came from
+    # ("buoy" when worked out from the buoy's own readings, else "model").
     temperature_change_24h: float | None = None
+    temperature_change_source: str | None = None
     tide: Tide | None = None
+    # Hourly modelled sea temperature from now on. When a buoy is used the values
+    # are shifted by forecast_offset (buoy minus model) so they follow on from it.
+    forecast: list[ForecastPoint] = field(default_factory=list)
+    forecast_offset: float | None = None
+
+
+@dataclass
+class ForecastPoint:
+    """Forecast sea temperature for one hour."""
+
+    time: datetime
+    temperature: float
 
 
 @dataclass
@@ -114,7 +129,7 @@ async def async_get_open_meteo(
         "current": _CURRENT_FIELDS,
         "hourly": "sea_surface_temperature,sea_level_height_msl",
         "past_hours": "25",
-        "forecast_hours": "36",
+        "forecast_hours": str(FORECAST_DAYS * 24),
         "timezone": "GMT",
         "cell_selection": "sea",
     }
@@ -142,16 +157,18 @@ async def async_get_open_meteo(
     hourly = data.get("hourly") or {}
     times = hourly.get("time") or []
     change = _change_24h(times, hourly.get("sea_surface_temperature") or [], observed, float(temperature))
-    tide = _tide_from_series(
-        times, hourly.get("sea_level_height_msl") or [], datetime.now(timezone.utc)
-    )
+    now = datetime.now(timezone.utc)
+    tide = _tide_from_series(times, hourly.get("sea_level_height_msl") or [], now)
+    forecast = _forecast_from_series(times, hourly.get("sea_surface_temperature") or [], now)
 
     return SeaReading(
         source="Open-Meteo Marine (model)",
         observed_at=observed,
         temperature=float(temperature),
         temperature_change_24h=change,
+        temperature_change_source="model" if change is not None else None,
         tide=tide,
+        forecast=forecast,
         wave_height=current.get("wave_height"),
         wave_period=current.get("wave_period"),
         wave_direction=current.get("wave_direction"),
@@ -171,6 +188,71 @@ def _change_24h(
     except (ValueError, IndexError):
         return None
     return None if earlier is None else round(current - earlier, 2)
+
+
+def _forecast_from_series(
+    times: list[str], values: list[float | None], now: datetime
+) -> list[ForecastPoint]:
+    """Hourly forecast from the current hour onwards, skipping gaps."""
+    start = now.replace(minute=0, second=0, microsecond=0)
+    points: list[ForecastPoint] = []
+    for stamp, value in zip(times, values, strict=False):
+        if value is None:
+            continue
+        when = datetime.fromisoformat(stamp).replace(tzinfo=timezone.utc)
+        if when >= start:
+            points.append(ForecastPoint(when, float(value)))
+    return points
+
+
+@dataclass
+class DailyForecast:
+    """Forecast sea temperature summary for one local calendar day."""
+
+    date: date
+    low: float
+    high: float
+    mean: float
+
+
+def daily_forecast(points: list[ForecastPoint], tz: tzinfo) -> list[DailyForecast]:
+    """Group the hourly forecast into local days.
+
+    Days with only a few hours (the rest of today late in the evening, or the
+    last day of the model run) are still returned; callers can check the date.
+    """
+    days: dict[date, list[float]] = {}
+    for point in points:
+        days.setdefault(point.time.astimezone(tz).date(), []).append(point.temperature)
+    return [
+        DailyForecast(
+            date=day,
+            low=round(min(values), 2),
+            high=round(max(values), 2),
+            mean=round(sum(values) / len(values), 2),
+        )
+        for day, values in sorted(days.items())
+    ]
+
+
+def buoy_change_24h(
+    history: list[tuple[datetime, float]],
+    observed_at: datetime,
+    temperature: float,
+    tolerance: timedelta = timedelta(hours=1),
+) -> float | None:
+    """Change since the buoy's own reading closest to 24 hours before observed_at.
+
+    Returns None when no earlier reading falls within the tolerance, so the
+    caller can fall back to the model.
+    """
+    target = observed_at - timedelta(hours=24)
+    best: tuple[timedelta, float] | None = None
+    for when, value in history:
+        gap = abs(when - target)
+        if gap <= tolerance and (best is None or gap < best[0]):
+            best = (gap, value)
+    return None if best is None else round(temperature - best[1], 2)
 
 
 def _tide_from_series(
@@ -414,6 +496,15 @@ def combine(
     def pick(measured: float | None, modelled: float | None) -> float | None:
         return measured if measured is not None else modelled
 
+    # Shift the model forecast so it starts from the measured temperature.
+    offset: float | None = None
+    forecast: list[ForecastPoint] = []
+    if model is not None and model.forecast:
+        offset = round(buoy.temperature - model.temperature, 2)
+        forecast = [
+            ForecastPoint(p.time, round(p.temperature + offset, 2)) for p in model.forecast
+        ]
+
     return SeaReading(
         source=f"Buoy: {buoy.name} (measured)",
         observed_at=buoy.observed_at,
@@ -428,7 +519,10 @@ def combine(
         station_distance_km=dist,
         model_temperature=model.temperature if model else None,
         temperature_change_24h=model.temperature_change_24h if model else None,
+        temperature_change_source=model.temperature_change_source if model else None,
         tide=model.tide if model else tide,
+        forecast=forecast,
+        forecast_offset=offset,
     )
 
 

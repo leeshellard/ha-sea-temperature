@@ -46,6 +46,9 @@
       "sea_temperature": {
         "name": "Sea temperature"
       },
+      "sea_temperature_tomorrow": {
+        "name": "Sea temperature tomorrow"
+      },
       "swim_comfort": {
         "name": "Swim comfort",
         "state": {
@@ -118,6 +121,12 @@
       "invalid_auth": "The key or domain was rejected. Check both match what you registered.",
       "cannot_connect": "Could not reach the buoy service. Try again shortly.",
       "domain_required": "Enter the domain the key was issued for."
+    }
+  },
+  "services": {
+    "get_forecast": {
+      "name": "Get sea temperature forecast",
+      "description": "Returns the hourly and daily sea temperature forecast for the beach the target sensor belongs to. When a nearby buoy is used, the model forecast is shifted so it starts from the measured temperature."
     }
   }
 }

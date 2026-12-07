@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -14,13 +14,16 @@ from homeassistant.components.sensor import (
     SensorStateClass,
 )
 from homeassistant.const import UnitOfLength, UnitOfTemperature, UnitOfTime, DEGREE
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceResponse, SupportsResponse
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
+from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import TemperatureConverter
 
 from . import SeaTemperatureConfigEntry, SeaTemperatureCoordinator
-from .api import SeaReading
+from .api import DailyForecast, SeaReading, daily_forecast
 from .const import DOMAIN, WARN_GRID_DISTANCE_KM
 
 
@@ -73,6 +76,19 @@ def _swim_comfort(reading: SeaReading) -> str:
     return "warm"
 
 
+def _tomorrow(reading: SeaReading) -> DailyForecast | None:
+    tz = dt_util.get_default_time_zone()
+    tomorrow = (dt_util.now(tz) + timedelta(days=1)).date()
+    return next(
+        (d for d in daily_forecast(reading.forecast, tz) if d.date == tomorrow), None
+    )
+
+
+def _tomorrow_mean(reading: SeaReading) -> float | None:
+    day = _tomorrow(reading)
+    return day.mean if day else None
+
+
 SENSORS: tuple[SeaSensorDescription, ...] = (
     SeaSensorDescription(
         key="sea_temperature",
@@ -82,6 +98,14 @@ SENSORS: tuple[SeaSensorDescription, ...] = (
         state_class=SensorStateClass.MEASUREMENT,
         suggested_display_precision=1,
         value_fn=lambda r: r.temperature,
+    ),
+    SeaSensorDescription(
+        key="sea_temperature_tomorrow",
+        translation_key="sea_temperature_tomorrow",
+        device_class=SensorDeviceClass.TEMPERATURE,
+        native_unit_of_measurement=UnitOfTemperature.CELSIUS,
+        suggested_display_precision=1,
+        value_fn=_tomorrow_mean,
     ),
     SeaSensorDescription(
         key="swim_comfort",
@@ -162,6 +186,12 @@ async def async_setup_entry(
     """Set up sensors for a location."""
     coordinator = entry.runtime_data
     async_add_entities(SeaSensor(coordinator, entry, d) for d in SENSORS)
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        "get_forecast",
+        None,
+        "async_get_forecast",
+        supports_response=SupportsResponse.ONLY,
+    )
 
 
 class SeaSensor(CoordinatorEntity[SeaTemperatureCoordinator], SensorEntity):
@@ -219,7 +249,17 @@ class SeaSensor(CoordinatorEntity[SeaTemperatureCoordinator], SensorEntity):
             attrs["grid_longitude"] = data.grid_longitude
             attrs["distance_to_grid_point_km"] = data.distance_km
         if key == "temperature_change":
-            attrs["note"] = "Change in the Open-Meteo modelled sea temperature over the last 24 hours."
+            attrs["change_source"] = data.temperature_change_source
+            attrs["note"] = (
+                "Change in the buoy's measured temperature over the last 24 hours."
+                if data.temperature_change_source == "buoy"
+                else "Change in the Open-Meteo modelled sea temperature over the last 24 hours."
+            )
+        if key == "sea_temperature_tomorrow":
+            day = _tomorrow(data)
+            attrs["low"] = day.low if day else None
+            attrs["high"] = day.high if day else None
+            attrs.update(self._forecast_note(data))
         if key == "swim_comfort":
             attrs["temperature"] = data.temperature
             attrs["rough_water"] = (
@@ -240,3 +280,45 @@ class SeaSensor(CoordinatorEntity[SeaTemperatureCoordinator], SensorEntity):
                 "treat the value as approximate."
             )
         return attrs
+
+    @staticmethod
+    def _forecast_note(data: SeaReading) -> dict[str, Any]:
+        if data.forecast_offset is None:
+            return {"forecast_note": "Open-Meteo model forecast."}
+        return {
+            "forecast_offset": data.forecast_offset,
+            "forecast_note": (
+                "Open-Meteo model forecast, shifted by forecast_offset so it starts "
+                "from the buoy's measured temperature."
+            ),
+        }
+
+    async def async_get_forecast(self) -> ServiceResponse:
+        """Return the hourly and daily sea temperature forecast for this location."""
+        data = self.coordinator.data
+        unit = self.hass.config.units.temperature_unit
+
+        def conv(value: float) -> float:
+            return round(
+                TemperatureConverter.convert(value, UnitOfTemperature.CELSIUS, unit), 2
+            )
+
+        tz = dt_util.get_default_time_zone()
+        return {
+            "location": self.coordinator.config_entry.title,
+            "unit": unit,
+            **self._forecast_note(data),
+            "daily": [
+                {
+                    "date": d.date.isoformat(),
+                    "low": conv(d.low),
+                    "high": conv(d.high),
+                    "mean": conv(d.mean),
+                }
+                for d in daily_forecast(data.forecast, tz)
+            ],
+            "hourly": [
+                {"datetime": p.time.isoformat(), "temperature": conv(p.temperature)}
+                for p in data.forecast
+            ],
+        }

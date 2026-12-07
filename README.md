@@ -57,6 +57,7 @@ Add the integration again for each extra beach. Each one becomes a device with:
 | Entity | Enabled by default |
 |---|---|
 | Sea temperature | yes |
+| Sea temperature tomorrow (forecast, with `low` and `high` attributes) | yes |
 | Swim comfort (very cold → warm, with a `rough_water` flag) | yes |
 | Sea state (Douglas scale, calm → phenomenal) | yes |
 | Temperature change over 24 h | yes |
@@ -76,12 +77,39 @@ type: custom:sea-temperature-card
 entity: sensor.praa_sands_sea_temperature   # any sensor from the beach
 ```
 
-Optional settings: `name` (title), `show_graph` (default `true`) and `days` (history length, default `7`).
+Optional settings: `name` (title), `show_graph` (default `true`), `days` (history length, default `7`)
+and `forecast_days` (how much forecast to draw after the history, default `3`, `0` to hide it).
 
 The card shows the current temperature with its 24-hour change, swim comfort (and a rough-water
 warning), sea state, waves, tide with the next high and low, where the reading came from, and a
 7-day history graph. Touch or hover on the graph to read values, and click or tap any value (the temperature, swim comfort, sea state, waves, tides, or "Last 7 days") to open Home Assistant's history for that sensor. The graph uses Home Assistant's
-own recorded history, so a brand-new beach fills in over its first week.
+own recorded history, so a brand-new beach fills in over its first week. The forecast is drawn as
+a dashed line after the history.
+
+## Forecast
+
+The **Sea temperature tomorrow** sensor gives the average forecast temperature for tomorrow (your
+Home Assistant time zone), with `low` and `high` attributes. For more, call the
+`sea_temperature.get_forecast` action on any sensor from the beach. It returns 7 days of hourly
+values and a daily low, high and mean:
+
+```yaml
+action: sea_temperature.get_forecast
+target:
+  entity_id: sensor.praa_sands_sea_temperature
+response_variable: forecast
+```
+
+The forecast comes from the Open-Meteo model. When a nearby buoy is supplying the temperature, the
+forecast is shifted by the difference between the buoy and the model (`forecast_offset`), so it
+carries on from the measured value instead of jumping to the model's.
+
+## Temperature change over 24 hours
+
+When a buoy supplies the temperature, the 24-hour change is worked out from that buoy's own readings,
+which the integration keeps for a day. Until it has a reading from about 24 hours earlier (for
+example on the first day, or after switching buoy), it uses the model's change instead. The
+`change_source` attribute says which (`buoy` or `model`).
 
 ## Tides
 
